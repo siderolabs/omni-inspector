@@ -13,10 +13,12 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"os"
 	"os/signal"
 	"slices"
+	"strings"
 	"syscall"
 	"time"
 
@@ -39,7 +41,6 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/encoding/gzip"
-	"google.golang.org/protobuf/encoding/protojson"
 
 	"github.com/siderolabs/omni-inspector/internal/frontend"
 	"github.com/siderolabs/omni-inspector/internal/pkg/clientconfig"
@@ -69,14 +70,13 @@ func run() error {
 	}
 
 	marshaller := &gateway.JSONPb{
-		MarshalOptions: protojson.MarshalOptions{
-			UseProtoNames:  true,
-			UseEnumNumbers: true,
-		},
+		UseProtoNames:  true,
+		UseEnumNumbers: true,
 	}
 
 	runtimeMux := gateway.NewServeMux(
 		gateway.WithMarshalerOption(gateway.MIMEWildcard, marshaller),
+		gateway.WithIncomingHeaderMatcher(incomingHeaderMatcher),
 	)
 
 	mux := http.NewServeMux()
@@ -87,18 +87,18 @@ func run() error {
 	mux.Handle("/", staticMux)
 
 	var (
-		serviceAccount string
+		serviceAccount string // base64-encoded service account key
 		opts           []client.Option
 	)
 
 	envKey, valueBase64 := serviceaccount.GetFromEnv()
 	if envKey != "" {
-		sa, saErr := serviceaccount.Decode(valueBase64)
-		if saErr != nil {
-			return saErr
+		// validate the key early to fail fast on a malformed value
+		if _, saErr := serviceaccount.Decode(valueBase64); saErr != nil {
+			return fmt.Errorf("failed to decode service account key from env var %q: %w", envKey, saErr)
 		}
 
-		serviceAccount = sa.Name
+		serviceAccount = valueBase64
 
 		opts = append(opts, client.WithServiceAccount(valueBase64))
 	}
@@ -154,6 +154,31 @@ func run() error {
 	}
 
 	return nil
+}
+
+// forwardedMetadataKeys lists the gRPC metadata keys the frontend may set via 'Grpc-Metadata-<key>' HTTP headers.
+var forwardedMetadataKeys = []string{
+	"runtime",
+}
+
+// incomingHeaderMatcher keeps the grpc-gateway defaults and additionally forwards the allowlisted
+// 'Grpc-Metadata-<key>' headers as gRPC metadata.
+//
+// grpc-gateway >= v2.34 no longer forwards 'Grpc-Metadata-*' headers by default.
+// The allowlist is deliberate: the gateway talks to Omni as an admin service account,
+// so HTTP clients must not be able to inject arbitrary metadata.
+func incomingHeaderMatcher(key string) (string, bool) {
+	if mdKey, ok := strings.CutPrefix(textproto.CanonicalMIMEHeaderKey(key), gateway.MetadataHeaderPrefix); ok {
+		mdKey = strings.ToLower(mdKey)
+
+		if slices.Contains(forwardedMetadataKeys, mdKey) {
+			return mdKey, true
+		}
+
+		return "", false
+	}
+
+	return gateway.DefaultHeaderMatcher(key)
 }
 
 func initConnection(endpoint, serviceAccountBase64 string, opts ...client.Option) (*grpc.ClientConn, error) {
@@ -212,7 +237,6 @@ func initConnection(endpoint, serviceAccountBase64 string, opts ...client.Option
 			grpc.MaxCallRecvMsgSize(constants.GRPCMaxMessageSize),
 			grpc.UseCompressor(gzip.Name),
 		),
-		grpc.WithSharedWriteBuffer(true),
 	)
 
 	return grpc.NewClient(u.Host, grpcDialOptions...)
@@ -279,7 +303,7 @@ func createServiceAccount(ctx context.Context, logger *zap.Logger) (serviceAccou
 	}
 
 	// create service account with the generated key
-	_, err = rootClient.Management().CreateServiceAccount(ctx, name, armoredPublicKey, "Admin", false)
+	_, err = rootClient.Management().CreateServiceAccount(ctx, name, armoredPublicKey, "Admin")
 
 	return serviceAccountKey, err
 }
